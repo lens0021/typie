@@ -10,7 +10,8 @@ use selectors::matching::{
     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, QuirksMode,
     SelectorCaches, matches_selector,
 };
-use selectors::parser::{ParseRelative, Selector as SelectorsSelector};
+use selectors::parser::{Component, ParseRelative, Selector as SelectorsSelector};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
 pub struct Declaration {
@@ -28,6 +29,44 @@ struct Rule {
 #[derive(Default)]
 pub struct ComputedStylesheet {
     rules: Vec<Rule>,
+    // Rules indexed by their subject (rightmost) selector, so an element only
+    // tests rules that can possibly match it instead of all of them.
+    by_id: HashMap<String, Vec<usize>>,
+    by_class: HashMap<String, Vec<usize>>,
+    by_tag: HashMap<String, Vec<usize>>,
+    // Subject has no id/class/tag key (universal, attribute- or pseudo-only):
+    // no way to prune, so these are tested against every element.
+    unkeyed: Vec<usize>,
+}
+
+enum SubjectKey {
+    Id(String),
+    Class(String),
+    Tag(String),
+}
+
+// Extract a necessary condition for the subject compound to match: an id, else a
+// class, else a tag. `None` when the subject can't be keyed (universal, or only
+// attribute/pseudo simple selectors) — such rules must always be tested. A type
+// selector is keyed only when written lowercase; a case-preserving name (SVG /
+// MathML foreign content) is left unkeyed, since the matcher compares it raw
+// against `el.name()` and a lowercased bucket key would never be found.
+fn subject_key(sel: &SelectorsSelector<Simple>) -> Option<SubjectKey> {
+    let mut class: Option<&str> = None;
+    let mut tag: Option<&str> = None;
+    for comp in sel.iter() {
+        match comp {
+            Component::ID(v) => return Some(SubjectKey::Id(v.0.to_string())),
+            Component::Class(v) if class.is_none() => class = Some(v.0.as_ref()),
+            Component::LocalName(ln) if ln.name.0 == ln.lower_name.0 => {
+                tag = Some(ln.lower_name.0.as_ref())
+            }
+            _ => {}
+        }
+    }
+    class
+        .map(|c| SubjectKey::Class(c.to_string()))
+        .or_else(|| tag.map(|t| SubjectKey::Tag(t.to_string())))
 }
 
 impl ComputedStylesheet {
@@ -57,14 +96,55 @@ impl ComputedStylesheet {
                 }
             }
         }
-        Self { rules }
+        let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_class: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_tag: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut unkeyed: Vec<usize> = vec![];
+        for (idx, rule) in rules.iter().enumerate() {
+            match subject_key(&rule.selector) {
+                Some(SubjectKey::Id(s)) => by_id.entry(s).or_default().push(idx),
+                Some(SubjectKey::Class(s)) => by_class.entry(s).or_default().push(idx),
+                Some(SubjectKey::Tag(s)) => by_tag.entry(s).or_default().push(idx),
+                None => unkeyed.push(idx),
+            }
+        }
+        Self {
+            rules,
+            by_id,
+            by_class,
+            by_tag,
+            unkeyed,
+        }
     }
 
-    pub fn matched_for(&self, elem: &scraper::ElementRef<'_>) -> Vec<Declaration> {
-        let mut matched: Vec<&Rule> = self
-            .rules
+    // `caches` is a scratch memo reused across the whole paste; the caller owns
+    // one and threads it through the walk so matches don't reallocate it per rule.
+    pub fn matched_for(
+        &self,
+        elem: &scraper::ElementRef<'_>,
+        caches: &mut SelectorCaches,
+    ) -> Vec<Declaration> {
+        let el = elem.value();
+        let mut candidates: Vec<usize> = vec![];
+        if let Some(id) = el.id()
+            && let Some(v) = self.by_id.get(id)
+        {
+            candidates.extend_from_slice(v);
+        }
+        for class in el.classes() {
+            if let Some(v) = self.by_class.get(class) {
+                candidates.extend_from_slice(v);
+            }
+        }
+        if let Some(v) = self.by_tag.get(el.name()) {
+            candidates.extend_from_slice(v);
+        }
+        candidates.extend_from_slice(&self.unkeyed);
+
+        let mut matched: Vec<&Rule> = candidates
             .iter()
-            .filter(|r| matches_one(&r.selector, elem))
+            .map(|&i| &self.rules[i])
+            .filter(|r| matches_one(&r.selector, elem, caches))
             .collect();
         matched.sort_by(|a, b| {
             b.selector
@@ -87,12 +167,15 @@ impl ComputedStylesheet {
     }
 }
 
-fn matches_one(sel: &SelectorsSelector<Simple>, elem: &scraper::ElementRef<'_>) -> bool {
-    let mut caches = SelectorCaches::default();
+fn matches_one(
+    sel: &SelectorsSelector<Simple>,
+    elem: &scraper::ElementRef<'_>,
+    caches: &mut SelectorCaches,
+) -> bool {
     let mut ctx = MatchingContext::<Simple>::new(
         MatchingMode::Normal,
         None,
-        &mut caches,
+        caches,
         QuirksMode::NoQuirks,
         NeedsSelectorFlags::No,
         MatchingForInvalidation::No,
@@ -246,13 +329,17 @@ mod tests {
     use super::*;
     use scraper::Selector;
 
+    fn matched(s: &ComputedStylesheet, e: &scraper::ElementRef<'_>) -> Vec<Declaration> {
+        s.matched_for(e, &mut SelectorCaches::default())
+    }
+
     #[test]
     fn tag_selector() {
         let html = r#"<style>p { color: red; }</style><p>x</p>"#;
         let doc = Html::parse_fragment(html);
         let s = ComputedStylesheet::from_html(&doc);
         let p = doc.select(&Selector::parse("p").unwrap()).next().unwrap();
-        let d = s.matched_for(&p);
+        let d = matched(&s, &p);
         assert!(d.iter().any(|x| x.property == "color" && x.value == "red"));
     }
 
@@ -266,11 +353,11 @@ mod tests {
         let with_class = it.next().unwrap();
         let without = it.next().unwrap();
         assert!(
-            s.matched_for(&with_class)
+            matched(&s, &with_class)
                 .iter()
                 .any(|x| x.property == "color")
         );
-        assert!(s.matched_for(&without).is_empty());
+        assert!(matched(&s, &without).is_empty());
     }
 
     #[test]
@@ -282,12 +369,8 @@ mod tests {
         let mut it = doc.select(&p_sel);
         let with_id = it.next().unwrap();
         let without = it.next().unwrap();
-        assert!(
-            s.matched_for(&with_id)
-                .iter()
-                .any(|x| x.property == "color")
-        );
-        assert!(s.matched_for(&without).is_empty());
+        assert!(matched(&s, &with_id).iter().any(|x| x.property == "color"));
+        assert!(matched(&s, &without).is_empty());
     }
 
     #[test]
@@ -302,12 +385,12 @@ mod tests {
         let div_sel = Selector::parse("div").unwrap();
         let div_classed = doc.select(&div_sel).next().unwrap();
         assert!(
-            s.matched_for(&p_classed)
+            matched(&s, &p_classed)
                 .iter()
                 .any(|x| x.property == "color")
         );
-        assert!(s.matched_for(&p_plain).is_empty());
-        assert!(s.matched_for(&div_classed).is_empty());
+        assert!(matched(&s, &p_plain).is_empty());
+        assert!(matched(&s, &div_classed).is_empty());
     }
 
     #[test]
@@ -319,8 +402,8 @@ mod tests {
         let mut it = doc.select(&p_sel);
         let nested = it.next().unwrap();
         let top = it.next().unwrap();
-        assert!(s.matched_for(&nested).iter().any(|x| x.property == "color"));
-        assert!(s.matched_for(&top).is_empty());
+        assert!(matched(&s, &nested).iter().any(|x| x.property == "color"));
+        assert!(matched(&s, &top).is_empty());
     }
 
     #[test]
@@ -329,7 +412,7 @@ mod tests {
         let doc = Html::parse_fragment(html);
         let s = ComputedStylesheet::from_html(&doc);
         let p = doc.select(&Selector::parse("p").unwrap()).next().unwrap();
-        let d = s.matched_for(&p);
+        let d = matched(&s, &p);
         assert!(
             d.iter().find(|x| x.property == "color").is_none(),
             "!important declaration should be skipped"
@@ -342,7 +425,7 @@ mod tests {
         let doc = Html::parse_fragment(html);
         let s = ComputedStylesheet::from_html(&doc);
         let p = doc.select(&Selector::parse("p").unwrap()).next().unwrap();
-        let d = s.matched_for(&p);
+        let d = matched(&s, &p);
         assert_eq!(
             d.iter().find(|x| x.property == "color").unwrap().value,
             "red"
@@ -356,8 +439,8 @@ mod tests {
         let s = ComputedStylesheet::from_html(&doc);
         let h1 = doc.select(&Selector::parse("h1").unwrap()).next().unwrap();
         let p = doc.select(&Selector::parse("p").unwrap()).next().unwrap();
-        assert!(s.matched_for(&h1).iter().any(|x| x.property == "color"));
-        assert!(s.matched_for(&p).iter().any(|x| x.property == "color"));
+        assert!(matched(&s, &h1).iter().any(|x| x.property == "color"));
+        assert!(matched(&s, &p).iter().any(|x| x.property == "color"));
     }
 
     #[test]
@@ -369,8 +452,8 @@ mod tests {
         let mut it = doc.select(&p_sel);
         let direct = it.next().unwrap();
         let indirect = it.next().unwrap();
-        assert!(s.matched_for(&direct).iter().any(|x| x.property == "color"));
-        assert!(s.matched_for(&indirect).is_empty());
+        assert!(matched(&s, &direct).iter().any(|x| x.property == "color"));
+        assert!(matched(&s, &indirect).is_empty());
     }
 
     #[test]
@@ -380,7 +463,7 @@ mod tests {
         let s = ComputedStylesheet::from_html(&doc);
         let p = doc.select(&Selector::parse("p").unwrap()).next().unwrap();
         assert_eq!(
-            s.matched_for(&p)
+            matched(&s, &p)
                 .iter()
                 .find(|x| x.property == "color")
                 .unwrap()
@@ -402,7 +485,7 @@ mod tests {
         let doc = Html::parse_fragment(html);
         let s = ComputedStylesheet::from_html(&doc);
         let p = doc.select(&Selector::parse("p").unwrap()).next().unwrap();
-        let d = s.matched_for(&p);
+        let d = matched(&s, &p);
         let ff = d
             .iter()
             .find(|x| x.property == "font-family")
@@ -412,5 +495,35 @@ mod tests {
             "quoted !important should remain in value, got: {:?}",
             ff.value
         );
+    }
+
+    #[test]
+    fn unkeyed_attribute_subject_still_matches() {
+        // `[data-x]` subject has no id/class/tag key, so it lands in the unkeyed
+        // bucket and must be tested against every element rather than pruned.
+        let html = r#"<style>[data-x] { color: red; }</style><p data-x>a</p><p>b</p>"#;
+        let doc = Html::parse_fragment(html);
+        let s = ComputedStylesheet::from_html(&doc);
+        let p_sel = Selector::parse("p").unwrap();
+        let mut it = doc.select(&p_sel);
+        let with = it.next().unwrap();
+        let without = it.next().unwrap();
+        assert!(matched(&s, &with).iter().any(|x| x.property == "color"));
+        assert!(matched(&s, &without).is_empty());
+    }
+
+    #[test]
+    fn case_preserving_foreign_type_selector_still_matches() {
+        // Foreign (SVG) element names are case-preserving, so keying a `clipPath`
+        // rule by its lowercased name would never match `el.name()`. It must fall
+        // to the unkeyed bucket and still match a <clipPath> element.
+        let html = r#"<svg><style>clipPath { color: red; }</style><clipPath></clipPath></svg>"#;
+        let doc = Html::parse_fragment(html);
+        let s = ComputedStylesheet::from_html(&doc);
+        let el = doc
+            .select(&Selector::parse("clipPath").unwrap())
+            .next()
+            .expect("clipPath element present");
+        assert!(matched(&s, &el).iter().any(|x| x.property == "color"));
     }
 }

@@ -12,6 +12,7 @@ use crate::html::parse::stylesheet::{ComputedStylesheet, Declaration, parse_inli
 use editor_model::{Fragment, Modifier, PlainNode, PlainTabNode, PlainTextNode};
 use editor_resource::Resource;
 use scraper::{ElementRef, Node as ScraperNode};
+use selectors::matching::SelectorCaches;
 
 pub fn walk<'a>(
     node: ego_tree::NodeRef<'a, ScraperNode>,
@@ -19,6 +20,7 @@ pub fn walk<'a>(
     inline_mods: &[Modifier],
     pending_block: &[Modifier],
     sheet: &ComputedStylesheet,
+    caches: &mut SelectorCaches,
     resource: &Resource,
 ) {
     match node.value() {
@@ -29,7 +31,7 @@ pub fn walk<'a>(
                 return;
             }
 
-            let stylesheet_decls = sheet.matched_for(&elem);
+            let stylesheet_decls = sheet.matched_for(&elem, caches);
             let inline_decls: Vec<Declaration> = match elem.value().attr("style") {
                 Some(s) => parse_inline_style(s),
                 None => vec![],
@@ -81,7 +83,7 @@ pub fn walk<'a>(
                     _ => {
                         let mut kids = vec![];
                         for c in elem.children() {
-                            walk(c, &mut kids, &new_inline, &[], sheet, resource);
+                            walk(c, &mut kids, &new_inline, &[], sheet, caches, resource);
                         }
                         out.push(Fragment {
                             node: plain_node,
@@ -95,7 +97,7 @@ pub fn walk<'a>(
             }
 
             for c in node.children() {
-                walk(c, out, &new_inline, &new_pending, sheet, resource);
+                walk(c, out, &new_inline, &new_pending, sheet, caches, resource);
             }
         }
         ScraperNode::Text(text) => {

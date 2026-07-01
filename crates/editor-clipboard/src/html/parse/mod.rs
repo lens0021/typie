@@ -14,6 +14,7 @@ use base64::engine::general_purpose::STANDARD;
 use editor_model::{Fragment, PlainNode, PlainRootNode};
 use editor_resource::Resource;
 use scraper::{Html, Selector};
+use selectors::matching::SelectorCaches;
 use std::sync::OnceLock;
 
 fn body_selector() -> &'static Selector {
@@ -58,13 +59,24 @@ fn extract_meta_slice(doc: &Html) -> Option<Slice> {
 
 fn fallback_body_parse(doc: &Html, resource: &Resource) -> Slice {
     let sheet = crate::html::parse::stylesheet::ComputedStylesheet::from_html(doc);
+    // One scratch cache for the whole paste; threaded through the walk so selector
+    // matching doesn't reallocate it per element/rule.
+    let mut caches = SelectorCaches::default();
     let body = doc
         .select(body_selector())
         .next()
         .unwrap_or_else(|| doc.root_element());
     let mut children = vec![];
     for child in body.children() {
-        crate::html::parse::walker::walk(child, &mut children, &[], &[], &sheet, resource);
+        crate::html::parse::walker::walk(
+            child,
+            &mut children,
+            &[],
+            &[],
+            &sheet,
+            &mut caches,
+            resource,
+        );
     }
     Slice {
         fragment: Fragment {
